@@ -1,6 +1,6 @@
 {
     "name": "Hands-Free Anki",
-    "package": "hands-free-anki",
+    "package": "hands_free_anki",
     "mod": 1738886400,
     "min_point_version": 54,
     "max_point_version": 231,

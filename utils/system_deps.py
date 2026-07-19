@@ -46,6 +46,7 @@ def check_tesseract() -> Tuple[bool, Optional[str]]:
         windows_paths = [
             r"C:\Program Files\Tesseract-OCR\tesseract.exe",
             r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+            r"D:\Tesseract\tesseract.exe",
         ]
         for path in windows_paths:
             if shutil.which(path) or __import__("os").path.exists(path):

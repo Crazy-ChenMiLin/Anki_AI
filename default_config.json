@@ -37,7 +37,7 @@
     "microphone_index": null,
     "energy_threshold": 1000,
     "dynamic_threshold": true,
-    "whisper_model": "whisper-large-v3",
+    "whisper_model": "whisper-1",
     "elevenlabs_api_key": "",
     "elevenlabs_model_id": "scribe_v1",
     "enable_google_fallback": true,
@@ -45,8 +45,8 @@
   },
   "ocr": {
     "enabled": true,
-    "engine": "gpt4_vision",
-    "languages": ["eng"],
+    "engine": "tesseract",
+    "languages": ["eng", "chi_sim"],
     "skipped_by_user": false
   },
   "scoring": {

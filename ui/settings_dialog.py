@@ -1053,7 +1053,7 @@ class SettingsDialog(QDialog):
         stt_layout.addRow("Primary engine:", self.stt_primary_provider)
 
         self.stt_whisper_model = QLineEdit()
-        self.stt_whisper_model.setPlaceholderText("whisper-large-v3")
+        self.stt_whisper_model.setPlaceholderText("whisper-1")
         stt_layout.addRow("Whisper model:", self.stt_whisper_model)
 
         self.stt_google_fallback = QCheckBox(
@@ -1999,7 +1999,7 @@ class SettingsDialog(QDialog):
 
         # STT
         self.config.stt.provider = self.stt_primary_provider.currentData()
-        self.config.stt.whisper_model = self.stt_whisper_model.text().strip() or "whisper-large-v3"
+        self.config.stt.whisper_model = self.stt_whisper_model.text().strip() or "whisper-1"
         self.config.stt.enable_google_fallback = self.stt_google_fallback.isChecked()
         self.config.stt.enable_sphinx_fallback = self.stt_sphinx_fallback.isChecked()
         self.config.stt.silence_timeout = self.stt_silence_timeout.value()

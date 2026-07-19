@@ -58,7 +58,7 @@ class STTConfig:
     # Minimum audio energy to be considered speech (0-4000)
     energy_threshold: int = 1384
     dynamic_threshold: bool = False  # Auto-adjust threshold based on ambient noise
-    whisper_model: str = "whisper-large-v3"
+    whisper_model: str = "whisper-1"
     elevenlabs_api_key: str = ""  # Can share with TTS key
     elevenlabs_model_id: str = "scribe_v1"  # ElevenLabs STT model
     enable_google_fallback: bool = True
@@ -69,8 +69,8 @@ class STTConfig:
 class OCRConfig:
     """OCR configuration."""
     enabled: bool = True
-    engine: Literal["tesseract", "easyocr", "gpt4_vision"] = "gpt4_vision"
-    languages: list[str] = field(default_factory=lambda: ["eng", "deu"])
+    engine: Literal["tesseract", "easyocr", "gpt4_vision"] = "tesseract"
+    languages: list[str] = field(default_factory=lambda: ["eng", "chi_sim"])
     # User chose to skip OCR (tesseract not installed)
     skipped_by_user: bool = False
     # GPT-4 Vision model (gpt-4o is recommended for best results)

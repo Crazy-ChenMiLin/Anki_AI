@@ -89,7 +89,7 @@ If you want to build/install the addon yourself:
 ```bash
 cd ~/.local/share/Anki2/addons21/
 git clone https://github.com/fsch-ppi/hands-free-anki.git
-cd hands-free-anki
+cd hands_free_anki
 ```
 
 ### 2. Install Python dependencies

@@ -30,6 +30,7 @@ class OCRService:
         self._openai_api_key = openai_api_key
         self._tesseract_available: Optional[bool] = None
         self._tesseract_path: Optional[str] = None
+        self._tesseract_fallback_tried: bool = False
         self._easyocr_reader = None
         self._openai_client = None
         self._cache_dir = Config.get_cache_dir() / "ocr"
@@ -68,6 +69,24 @@ class OCRService:
                 self._tesseract_path = path
                 return True
 
+            # Fallback: pytesseract may still locate a working binary even if our
+            # own check_tesseract() failed (e.g. PATH/permission edge cases).
+            # Only attempt this once to avoid repeating costly failures.
+            if self._tesseract_fallback_tried is False:
+                self._tesseract_fallback_tried = True
+                try:
+                    import pytesseract
+                    if self._tesseract_path:
+                        pytesseract.pytesseract.tesseract_cmd = self._tesseract_path
+                    # A successful version query means a usable binary exists.
+                    pytesseract.get_tesseract_version()
+                    self._tesseract_available = True
+                    if not self._tesseract_path:
+                        self._tesseract_path = "tesseract"  # rely on PATH
+                    return True
+                except Exception:
+                    pass
+
             self._tesseract_available = False
 
             # Show dialog only once per session and only if OCR is enabled
@@ -97,6 +116,9 @@ class OCRService:
         """Check if OCR is available."""
         if self.config.engine == "gpt4_vision":
             return bool(self._openai_api_key)
+        # Re-check if not yet determined (defensive against init-order issues)
+        if self._tesseract_available is None and self.config.engine != "gpt4_vision" and not self.config.skipped_by_user:
+            self._check_tesseract()
         return self._tesseract_available or False
 
     def is_skipped_by_user(self) -> bool:
@@ -204,7 +226,7 @@ class OCRService:
                     "No OpenAI API key configured for GPT-4 Vision OCR")
                 return None
             try:
-                from ..vendor.openai import OpenAI
+                from openai import OpenAI
                 self._openai_client = OpenAI(api_key=self._openai_api_key)
             except Exception as e:
                 logger.error(f"Failed to create OpenAI client: {e}")

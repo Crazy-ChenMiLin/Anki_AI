@@ -112,9 +112,19 @@ class HandsFreeReviewer:
         # Auto-calibrate microphone
         self._auto_calibrate_mic()
 
-        # Show OCR disabled indicator if needed
+        # Show OCR-unavailable indicator only when OCR is off AND the current
+        # card actually has images (pure-text cards should not show it).
         if not self.ocr.is_available():
-            self._show_ocr_disabled_indicator()
+            has_images = False
+            try:
+                card = mw.reviewer.card if mw and mw.reviewer else None
+                if card is not None:
+                    q = getattr(card, "question", "") or ""
+                    a = getattr(card, "answer", "") or ""
+                    has_images = ("<img" in q) or ("<img" in a)
+            except Exception:
+                has_images = False
+            self._show_ocr_disabled_indicator(has_images)
 
         # If we're already in review, process current card
         if mw.state == "review" and mw.reviewer.card:
@@ -961,27 +971,65 @@ class HandsFreeReviewer:
     def _apply_rating(self, rating: int):
         """Apply the rating to the current card."""
         def do_rating():
-            if mw.reviewer.card and mw.state == "review":
+            if mw.reviewer and mw.reviewer.card and mw.state == "review":
                 # First show the answer (required by Anki)
-                mw.reviewer._showAnswer()
+                self._reviewer_show_answer()
                 # Then apply the rating
-                mw.reviewer._answerCard(rating)
+                self._reviewer_answer_card(rating)
 
         mw.taskman.run_on_main(do_rating)
 
     def _apply_rating_after_answer(self, rating: int):
         """Apply the rating when answer is already shown."""
         def do_rating():
-            if mw.reviewer.card and mw.state == "review":
+            if mw.reviewer and mw.reviewer.card and mw.state == "review":
                 # Answer is already shown, just apply rating
-                mw.reviewer._answerCard(rating)
+                self._reviewer_answer_card(rating)
 
         mw.taskman.run_on_main(do_rating)
 
+    def _reviewer_show_answer(self):
+        """Show the answer via the most compatible Anki Reviewer API.
+
+        Prefers the public ``showAnswer()`` wrapper (stable across Anki
+        versions) and falls back to the private ``_showAnswer()`` for
+        builds where the public wrapper is unavailable.
+        """
+        if not (mw.reviewer and mw.reviewer.card and mw.state == "review"):
+            return
+        for method in ("showAnswer", "_showAnswer"):
+            fn = getattr(mw.reviewer, method, None)
+            if fn is None:
+                continue
+            try:
+                fn()
+                return
+            except Exception as exc:  # defensive: never crash the flow
+                print(f"[Hands-Free] showAnswer() via {method} failed: {exc}")
+        print("[Hands-Free] Could not show answer via Anki Reviewer API")
+
+    def _reviewer_answer_card(self, rating: int):
+        """Answer the current card via the most compatible Reviewer API.
+
+        Prefers the public ``answerCard(ease)`` wrapper and falls back to
+        the private ``_answerCard(ease)``.
+        """
+        if not (mw.reviewer and mw.reviewer.card and mw.state == "review"):
+            return
+        for method in ("answerCard", "_answerCard"):
+            fn = getattr(mw.reviewer, method, None)
+            if fn is None:
+                continue
+            try:
+                fn(rating)
+                return
+            except Exception as exc:  # defensive: never crash the flow
+                print(f"[Hands-Free] answerCard() via {method} failed: {exc}")
+        print("[Hands-Free] Could not answer card via Anki Reviewer API")
+
     def _show_answer(self):
         """Show the answer in the reviewer."""
-        if mw.reviewer.card and mw.state == "review":
-            mw.reviewer._showAnswer()
+        self._reviewer_show_answer()
 
     def _handle_error(self, error_message: str):
         """Handle an error by stopping hands-free mode."""
@@ -1214,8 +1262,19 @@ class HandsFreeReviewer:
                 ''')
         mw.taskman.run_on_main(show_indicator)
 
-    def _show_ocr_disabled_indicator(self):
-        """Show a small indicator in top-right that OCR is disabled."""
+    def _show_ocr_disabled_indicator(self, has_images: bool = False):
+        """Show a small indicator that OCR is unavailable for images.
+
+        Args:
+            has_images: only show when the current card actually contains an
+                <img>, so pure-text cards don't mislead the user into thinking
+                something is wrong with the card itself.
+        """
+        # Don't nag on text-only cards: OCR is an optional image aid.
+        if not has_images:
+            self._hide_ocr_disabled_indicator()
+            return
+
         def show_indicator():
             if mw and mw.web:
                 mw.web.eval('''
@@ -1225,8 +1284,8 @@ class HandsFreeReviewer:
                             ind = document.createElement("div");
                             ind.id = "hf-ocr-disabled";
                             ind.style.cssText = "position:fixed;top:10px;right:10px;padding:6px 12px;border-radius:6px;font-size:11px;background:rgba(230,126,34,0.9);color:white;z-index:9998;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,0.2);";
-                            ind.innerHTML = "📷 OCR disabled";
-                            ind.title = "Tesseract not installed. Images in cards will be skipped.\\nClick to learn how to install.";
+                            ind.innerHTML = "📷 OCR unavailable for images";
+                            ind.title = "Tesseract not detected. Images in cards will be skipped.\\nClick to learn how to install.";
                             ind.onclick = function() {
                                 pycmd("hf_show_ocr_help");
                             };
