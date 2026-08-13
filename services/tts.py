@@ -14,6 +14,17 @@ import requests
 from ..config import TTSConfig
 
 
+def _safe_console_text(text: str) -> str:
+    """Make text safe for the current stdout encoder (Windows GBK console)."""
+    import sys
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        return text.encode(encoding, errors="backslashreplace").decode(
+            encoding, errors="replace")
+    except Exception:
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
 class TTSService:
     """Text-to-Speech service that tries preferred providers before offline fallback."""
 
@@ -56,7 +67,7 @@ class TTSService:
         # Log to debug panel if available
         if self._debug_logger:
             self._debug_logger(message, level)
-        print(f"[TTS {level.upper()}] {message}")
+        print(_safe_console_text(f"[TTS {level.upper()}] {message}"))
 
     def _get_offline_engine(self):
         """Lazily initialize pyttsx3 engine."""

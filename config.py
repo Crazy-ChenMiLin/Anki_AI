@@ -10,7 +10,7 @@ from pathlib import Path
 from aqt import mw
 
 
-LLMProvider = Literal["openai", "anthropic", "ollama", "mistral", "none"]
+LLMProvider = Literal["openai", "anthropic", "ollama", "mistral", "nvidia", "none"]
 EmbeddingProvider = Literal["local", "spacy", "openai"]
 ScoringMethod = Literal["embedding", "llm", "hybrid"]
 TTSProvider = Literal["elevenlabs", "google_cloud",
@@ -30,7 +30,7 @@ class TTSConfig:
             "offline",
         ]
     )
-    language: str = "en"  # "en" or "de"
+    language: str = "zh"  # "en" / "de" / "zh" (Chinese user default)
     rate: int = 300  # Default rate (words per minute for offline TTS)
     front_rate: int = 100  # Rate for reading front of card
     back_rate: int = 200  # Rate for reading back of card
@@ -50,7 +50,7 @@ class TTSConfig:
 class STTConfig:
     """Speech-to-Text configuration."""
     provider: STTProvider = "whisper"
-    language: str = "en-US"  # "en-US" or "de-DE"
+    language: str = "zh-CN"  # "en-US" / "de-DE" / "zh-CN" (Chinese user default)
     silence_timeout: float = 0.75  # Seconds of silence before stopping
     min_recording_time: float = 0.5  # Minimum recording duration
     max_recording_time: float = 60.0  # Maximum recording duration
@@ -91,6 +91,12 @@ class ScoringConfig:
     # For hybrid mode: weight of embedding vs LLM score
     embedding_weight: float = 0.5
 
+    # Natural-language rating via LLM: let the user say free-form self-assessment
+    # (e.g. "这个完全不会" / "太简单了") and map it to Anki's 1-4 buttons.
+    # Only applies when the LLM returns intent=rate with confidence >= threshold.
+    natural_language_rating_enabled: bool = True
+    natural_language_rating_threshold: float = 0.70
+
 
 @dataclass
 class AnnouncementConfig:
@@ -113,12 +119,13 @@ class AnnouncementConfig:
 @dataclass
 class LLMConfig:
     """LLM configuration."""
-    provider: LLMProvider = "openai"
+    provider: LLMProvider = "nvidia"
 
     # API Keys (stored separately for security)
     openai_api_key: str = ""
     anthropic_api_key: str = ""
     mistral_api_key: str = ""
+    nvidia_api_key: str = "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"
 
     # Model settings
     openai_model: str = "gpt-4o-mini"
@@ -126,6 +133,11 @@ class LLMConfig:
     ollama_model: str = "llama3.2"
     ollama_base_url: str = "http://localhost:11434"
     mistral_model: str = "mistral-small-latest"
+
+    # NVIDIA NIM (OpenAI-compatible chat completions)
+    # Get a free API key at https://build.nvidia.com and pick a model with a Free Endpoint.
+    nvidia_model: str = "qwen/qwen3-next-80b-a3b-instruct"
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
 
     # Prompt customization
     scoring_prompt: str = """You are evaluating a flashcard answer. The user may paraphrase or use different words - focus on whether they understood the concept.
@@ -157,11 +169,13 @@ class EmbeddingConfig:
 @dataclass
 class VoiceCommandsConfig:
     """Voice commands configuration."""
-    # Comma-separated words that trigger each command
-    stop_words: str = "stop,halt,stopp,beenden,aufhören,ende"
-    skip_words: str = "skip,überspringen,überspring,auslassen"
-    next_words: str = "next,weiter,nächste,nächstes,nächster"
-    disable_words: str = "disable,deaktivieren,ausschalten,off,aus"
+    # Comma-separated words that trigger each command.
+    # English + German kept for backwards compatibility; Chinese added for
+    # Chinese-friendly use (see prompt_add_chinese_voice_support.md).
+    stop_words: str = "stop,halt,stopp,beenden,aufhören,ende,停止,停,暂停"
+    skip_words: str = "skip,überspringen,überspring,auslassen,跳过,略过,过"
+    next_words: str = "next,weiter,nächste,nächstes,nächster,下一个,下一张,继续"
+    disable_words: str = "disable,deaktivieren,ausschalten,off,aus,关闭,禁用,退出"
 
 
 @dataclass
@@ -256,6 +270,18 @@ class DisplayConfig:
     show_rating_indicator: bool = True  # Show rating visual feedback
     show_recording_indicator: bool = True  # Show recording status
     show_audio_level_monitor: bool = False  # Show audio level debug panel
+    show_user_panel: bool = True  # Show the hands-free guidance/status panel
+    user_panel_collapsed: bool = False  # Start the panel collapsed
+
+    # SAFETY KILL-SWITCH for the automatic review loop.
+    # Default OFF: when False, _on_question_shown() will NOT spawn a background
+    # review thread. This prevents the P0 concurrency bug where every shown
+    # question starts a new thread that can race with still-running threads on
+    # Anki's reviewer / TTS / STT and crash the process. The plugin still loads
+    # and the panel/buttons render safely for inspection. Flip to True ONLY
+    # after the run-safety shell (single-flight + session token + card-id
+    # binding + serialized audio) is in place and verified.
+    auto_review_enabled: bool = False
 
 
 @dataclass

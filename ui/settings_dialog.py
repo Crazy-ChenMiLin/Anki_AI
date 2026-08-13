@@ -212,6 +212,7 @@ class SettingsDialog(QDialog):
         self.language_combo.addItem("German (Deutsch)", "de")
         self.language_combo.addItem("French (Français)", "fr")
         self.language_combo.addItem("Spanish (Español)", "es")
+        self.language_combo.addItem("Chinese (中文)", "zh")
         lang_layout.addRow("Default language:", self.language_combo)
 
         lang_note = QLabel("<i>This affects TTS voice and prompts. Override per-deck in Deck Settings.</i>")
@@ -595,6 +596,14 @@ class SettingsDialog(QDialog):
             "Helps you know when to speak."
         )
         overlays_layout.addWidget(self.show_recording_indicator)
+
+        self.show_user_panel = QCheckBox("Show hands-free guidance panel")
+        self.show_user_panel.setToolTip(
+            "Shows a side panel with 'what you can say' guidance and a\n"
+            "live status of what the plugin is doing (reading / recording /\n"
+            "recognized text / AI judgment / button pressed)."
+        )
+        overlays_layout.addWidget(self.show_user_panel)
 
         layout.addWidget(overlays_group)
 
@@ -1536,6 +1545,7 @@ class SettingsDialog(QDialog):
         self.llm_provider.addItem("OpenAI", "openai")
         self.llm_provider.addItem("Anthropic (Claude)", "anthropic")
         self.llm_provider.addItem("Mistral AI", "mistral")
+        self.llm_provider.addItem("NVIDIA (NIM)", "nvidia")
         self.llm_provider.addItem("Ollama (Local)", "ollama")
         self.llm_provider.addItem("None (embedding only)", "none")
         provider_layout.addRow("Provider:", self.llm_provider)
@@ -1560,6 +1570,11 @@ class SettingsDialog(QDialog):
         self.mistral_key.setEchoMode(QLineEdit.EchoMode.Password)
         self.mistral_key.setPlaceholderText("mistral-...")
         keys_layout.addRow("Mistral API Key:", self.mistral_key)
+
+        self.nvidia_key = QLineEdit()
+        self.nvidia_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.nvidia_key.setPlaceholderText("nvapi-...")
+        keys_layout.addRow("NVIDIA API Key:", self.nvidia_key)
 
         layout.addWidget(keys_group)
 
@@ -1598,6 +1613,21 @@ class SettingsDialog(QDialog):
         self.ollama_url = QLineEdit()
         self.ollama_url.setPlaceholderText("http://localhost:11434")
         models_layout.addRow("Ollama URL:", self.ollama_url)
+
+        self.nvidia_model = QComboBox()
+        self.nvidia_model.setEditable(True)
+        self.nvidia_model.addItems([
+            "qwen/qwen3-next-80b-a3b-instruct",
+            "qwen/qwen3.5-122b-a10b",
+            "deepseek-ai/deepseek-v4-flash",
+            "deepseek-ai/deepseek-v4-pro",
+            "moonshotai/kimi-k2.6"
+        ])
+        models_layout.addRow("NVIDIA Model:", self.nvidia_model)
+
+        self.nvidia_base_url = QLineEdit()
+        self.nvidia_base_url.setPlaceholderText("https://integrate.api.nvidia.com/v1")
+        models_layout.addRow("NVIDIA Base URL:", self.nvidia_base_url)
 
         layout.addWidget(models_group)
 
@@ -1792,6 +1822,7 @@ class SettingsDialog(QDialog):
         self.show_user_answer.setChecked(self.config.display.show_user_answer)
         self.show_rating_indicator.setChecked(self.config.display.show_rating_indicator)
         self.show_recording_indicator.setChecked(self.config.display.show_recording_indicator)
+        self.show_user_panel.setChecked(self.config.display.show_user_panel)
         self.show_debug_console.setChecked(self.config.display.show_debug_console)
         self.show_audio_level_monitor.setChecked(self.config.display.show_audio_level_monitor)
 
@@ -1927,11 +1958,14 @@ class SettingsDialog(QDialog):
         self.openai_key.setText(self.config.llm.openai_api_key)
         self.anthropic_key.setText(self.config.llm.anthropic_api_key)
         self.mistral_key.setText(self.config.llm.mistral_api_key)
+        self.nvidia_key.setText(self.config.llm.nvidia_api_key)
         self.openai_model.setCurrentText(self.config.llm.openai_model)
         self.anthropic_model.setCurrentText(self.config.llm.anthropic_model)
         self.mistral_model.setCurrentText(self.config.llm.mistral_model)
         self.ollama_model.setText(self.config.llm.ollama_model)
         self.ollama_url.setText(self.config.llm.ollama_base_url)
+        self.nvidia_model.setCurrentText(self.config.llm.nvidia_model)
+        self.nvidia_base_url.setText(self.config.llm.nvidia_base_url)
         self.scoring_prompt.setPlainText(self.config.llm.scoring_prompt)
 
     def save_config(self):
@@ -1939,12 +1973,24 @@ class SettingsDialog(QDialog):
         # General / Language
         lang = self.language_combo.currentData()
         self.config.tts.language = lang
-        self.config.stt.language = "de-DE" if lang == "de" else "en-US"
+        # Map the selected language to the STT recognition locale. Previously
+        # only "de" mapped to "de-DE" and everything else fell back to
+        # "en-US", which broke Chinese (zh -> zh-CN). Now explicit per language.
+        stt_language_map = {
+            "en": "en-US",
+            "de": "de-DE",
+            "fr": "fr-FR",
+            "es": "es-ES",
+            "zh": "zh-CN",
+            "zh-CN": "zh-CN",
+        }
+        self.config.stt.language = stt_language_map.get(lang, "en-US")
 
         # Display settings
         self.config.display.show_user_answer = self.show_user_answer.isChecked()
         self.config.display.show_rating_indicator = self.show_rating_indicator.isChecked()
         self.config.display.show_recording_indicator = self.show_recording_indicator.isChecked()
+        self.config.display.show_user_panel = self.show_user_panel.isChecked()
         self.config.display.show_debug_console = self.show_debug_console.isChecked()
         self.config.display.show_audio_level_monitor = self.show_audio_level_monitor.isChecked()
 
@@ -2046,11 +2092,14 @@ class SettingsDialog(QDialog):
         self.config.llm.openai_api_key = self.openai_key.text()
         self.config.llm.anthropic_api_key = self.anthropic_key.text()
         self.config.llm.mistral_api_key = self.mistral_key.text()
+        self.config.llm.nvidia_api_key = self.nvidia_key.text()
         self.config.llm.openai_model = self.openai_model.currentText()
         self.config.llm.anthropic_model = self.anthropic_model.currentText()
         self.config.llm.mistral_model = self.mistral_model.currentText()
         self.config.llm.ollama_model = self.ollama_model.text()
         self.config.llm.ollama_base_url = self.ollama_url.text()
+        self.config.llm.nvidia_model = self.nvidia_model.currentText()
+        self.config.llm.nvidia_base_url = self.nvidia_base_url.text()
         self.config.llm.scoring_prompt = self.scoring_prompt.toPlainText()
 
         # Save

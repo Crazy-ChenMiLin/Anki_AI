@@ -15,6 +15,76 @@ from .config import Config
 from .services import TTSService, STTService, OCRService, ScoringService
 
 
+def _js_escape(text: str) -> str:
+    """Escape a string so it can be embedded safely inside a JS string literal.
+
+    Handles backslashes, quotes, and newlines. User-supplied text (recognized
+    speech, AI results) is always passed through this before being injected
+    into ``mw.web.eval`` templates via the ``textContent`` API.
+    """
+    if text is None:
+        text = ""
+    text = str(text)
+    return (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("'", "\\'")
+        .replace("\n", "\\n")
+        .replace("\r", "")
+    )
+
+
+def _safe_console_text(text: str) -> str:
+    """Make text safe for the current stdout encoder (Windows GBK console)."""
+    import sys
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        return text.encode(encoding, errors="backslashreplace").decode(
+            encoding, errors="replace")
+    except Exception:
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
+# Status-lamp metadata for the runtime status panel.
+# Maps (group, state) -> (css_color, chinese_label).
+# Color rule: green=working/active, gray=idle/disabled, yellow=processing,
+# red=error.
+_STATUS_META = {
+    "auto": {
+        "active": ("#22c55e", "开启"),
+        "off":    ("#6b7280", "已关闭"),
+        "error":  ("#ef4444", "错误"),
+    },
+    "input": {
+        "idle":        ("#6b7280", "空闲"),
+        "listening":   ("#22c55e", "正在听"),
+        "recognizing": ("#f59e0b", "识别中"),
+        "error":       ("#ef4444", "错误"),
+    },
+    "output": {
+        "idle":    ("#6b7280", "空闲"),
+        "speaking": ("#22c55e", "正在朗读"),
+        "stopped": ("#6b7280", "已停止"),
+        "error":   ("#ef4444", "错误"),
+    },
+    "ai": {
+        "idle":     ("#6b7280", "空闲"),
+        "ready":    ("#22c55e", "可用"),
+        "thinking": ("#f59e0b", "判断中"),
+        "ignored":  ("#f59e0b", "已忽略"),
+        "error":    ("#ef4444", "错误"),
+    },
+}
+
+
+def _panel_status_lamp(group: str, state: str):
+    """Return (css_color, label) for a status lamp, defaulting to grey 'unknown'."""
+    meta = _STATUS_META.get(group, {})
+    if state in meta:
+        return meta[state]
+    return ("#6b7280", "—")
+
+
 class HandsFreeReviewer:
     """
     Orchestrates the hands-free review process.
@@ -37,6 +107,25 @@ class HandsFreeReviewer:
         self._debug_logs: list[tuple[str, str, str]] = []
         self._debug_panel_visible = False
 
+        # User-facing guidance/status panel state
+        self._user_panel_visible = False
+        self._user_panel_collapsed = getattr(
+            config.display, "user_panel_collapsed", False)
+        self._nl_panel_updated = False
+
+        # Live state of the runtime status panel. Merged incrementally by
+        # ``_update_user_panel`` and rendered by ``_panel_status_js``.
+        self._panel_state = {
+            "auto": "active",
+            "input": "idle",
+            "output": "idle",
+            "ai": "ready",
+            "status": "启动中…",
+            "heard": "—",
+            "ai_text": "—",
+            "action": "—",
+        }
+
         # Initialize services
         self.tts = TTSService(config.tts)
         self.stt = STTService(config.stt, config.llm)
@@ -54,6 +143,16 @@ class HandsFreeReviewer:
         self._back_text: str = ""
         self._processing = False
         self._review_thread: Optional[threading.Thread] = None
+
+        # --- P0 run-safety shell state ---------------------------------
+        # Session token (single-flight): a counter that only ever increases.
+        # Each spawned review thread captures it; if it ever differs from the
+        # live token the thread is stale and must abort. Rotated on every new
+        # card and on stop(). See _next_token / _is_valid / _card_bound.
+        self._token = 0
+        self._token_lock = threading.Lock()   # guards self._token
+        self._audio_lock = threading.Lock()   # serializes TTS / STT
+        self._active_card_id = None           # card id the live token is bound to
 
         # Original reviewer methods (for restoration)
         self._original_show_question = None
@@ -82,7 +181,7 @@ class HandsFreeReviewer:
             log_debug(message)
 
         # Also print to console
-        print(f"[HF {level.upper()}] {message}")
+        print(_safe_console_text(f"[HF {level.upper()}] {message}"))
 
         # Store in memory (keep last 100 logs)
         self._debug_logs.append((timestamp, level, message))
@@ -99,11 +198,30 @@ class HandsFreeReviewer:
             return
 
         self.is_active = True
+        # Fresh session for the safety shell: clear any stale token/binding.
+        self._token = 0
+        self._active_card_id = None
         self._debug_logs.clear()
+        self._nl_panel_updated = False
 
         # Show debug panel if enabled
         if self.config.display.show_debug_console:
             self._show_debug_panel()
+
+        # Show the user-facing guidance/status panel
+        if self.config.display.show_user_panel:
+            self._show_user_panel()
+            # Honest status: if the automatic review loop is disabled (the
+            # default / safety mode), say so instead of "等待卡片" which would
+            # look like it is stuck.
+            auto_on = getattr(
+                self.config.display, "auto_review_enabled", False)
+            self._update_user_panel(
+                status=("已启动（自动复习已禁用·安全模式）"
+                        if not auto_on else "已启动，等待卡片"),
+                auto_state="active", input_state="idle",
+                output_state="idle", ai_state="ready")
+
         self.debug_log("Hands-free mode started", "success")
 
         # Hook into the reviewer
@@ -198,8 +316,31 @@ class HandsFreeReviewer:
         """Stop hands-free review mode."""
         self.is_active = False
         self._processing = False
-
+        # P0: invalidate the session token so any in-flight background review
+        # thread aborts at its next checkpoint instead of racing on a dead
+        # reviewer / TTS / STT.
+        self._invalidate_token()
         self.debug_log("Hands-free mode stopped", "info")
+
+        # Update + hide the user-facing panel.
+        # "关闭" is an intentional exit of Hands-Free (not a pause), so make the
+        # feedback explicit before the panel disappears — otherwise the user
+        # experiences it as a crash.
+        if self._user_panel_visible:
+            self._update_user_panel(
+                status="已关闭 Hands-Free",
+                action="已关闭自动复习，可继续手动使用 Anki",
+                auto_state="off", input_state="idle",
+                output_state="idle", ai_state="idle")
+            # Keep the closing message visible briefly, then remove.
+            def delayed_hide():
+                if mw and mw.web:
+                    mw.web.eval(
+                        'setTimeout(function(){'
+                        'document.getElementById("hf-user-panel")?.remove();'
+                        '}, 2000);')
+            mw.taskman.run_on_main(delayed_hide)
+            self._user_panel_visible = False
 
         # Hide debug panel
         self._hide_debug_panel()
@@ -235,9 +376,110 @@ class HandsFreeReviewer:
         except ValueError:
             pass
 
+    # ------------------------------------------------------------------
+    # P0 run-safety shell
+    #
+    # The automatic review loop spawns one background thread per shown card.
+    # Without guards, a fast card change (or a still-running previous thread)
+    # races on Anki's reviewer / TTS / STT and can crash the process. Four
+    # mechanisms make it safe:
+    #
+    #   1. session token   — a counter that only ever increases. Each spawned
+    #      thread captures it; if it ever differs from the live token the
+    #      thread is stale and must abort. Rotating it on every new card
+    #      (single-flight) and on stop() kills any in-flight thread cleanly.
+    #   2. single-flight   — _on_question_shown rotates the token before
+    #      spawning exactly one new thread, so at most one valid thread runs.
+    #   3. card binding    — destructive actions (rating / bury) only run when
+    #      the reviewer is still showing the EXACT card the thread was spawned
+    #      for (re-checked inside the main-thread closure too).
+    #   4. serialized audio — _safe_speak / _safe_listen wrap every TTS/STT
+    #      call in a lock so two threads can never interleave audio, and they
+    #      re-check the token after acquiring the lock (so a just-invalidated
+    #      thread won't start a new audio op).
+    # ------------------------------------------------------------------
+    def _next_token(self, card_id) -> int:
+        """Rotate the session token, bind it to ``card_id``, and return it.
+
+        Call exactly once per spawn. Invalidates any previously spawned
+        review thread (its captured token no longer matches), enforcing
+        single-flight.
+        """
+        with self._token_lock:
+            self._token += 1
+            self._active_card_id = card_id
+            return self._token
+
+    def _invalidate_token(self):
+        """Force any in-flight review thread to abort at its next checkpoint."""
+        with self._token_lock:
+            self._token += 1
+            self._active_card_id = None
+
+    def _is_valid(self, token: int) -> bool:
+        """True iff ``token`` is still the live session token AND we're active."""
+        return self.is_active and self._token == token
+
+    def _card_bound(self, token, card_id) -> bool:
+        """True iff the session is valid AND the reviewer is still showing the
+        exact card ``card_id``. Guards destructive actions."""
+        if not self._is_valid(token):
+            return False
+        try:
+            return (mw.state == "review"
+                    and mw.reviewer is not None
+                    and mw.reviewer.card is not None
+                    and mw.reviewer.card.id == card_id)
+        except Exception:
+            return False
+
+    def _safe_speak(self, text, token, rate=None, blocking=True) -> bool:
+        """Speak ``text`` only if the session is still valid, serialized so
+        audio never interleaves with another thread. Returns True if it
+        actually spoke. Aborts (returns False) if invalidated while waiting
+        for the audio lock."""
+        if not text:
+            return False
+        if not self._is_valid(token):
+            return False
+        with self._audio_lock:
+            if not self._is_valid(token):
+                return False
+            try:
+                if rate is not None:
+                    self.tts.set_rate(rate)
+                self.tts.speak(text, blocking=blocking)
+                return True
+            except Exception as e:
+                self.debug_log(f"TTS speak failed: {e}", "error")
+                return False
+
+    def _safe_listen(self, token, **kwargs):
+        """Listen for speech only if the session is valid, serialized with
+        TTS. Returns recognized text (or None). Aborts if invalidated."""
+        if not self._is_valid(token):
+            return None
+        with self._audio_lock:
+            if not self._is_valid(token):
+                return None
+            try:
+                return self.stt.listen_and_recognize(**kwargs)
+            except Exception as e:
+                self.debug_log(f"STT listen failed: {e}", "error")
+                return None
+
     def _on_question_shown(self, card: Optional[Card] = None):
         """Called when a question is shown."""
         if not self.is_active:
+            return
+
+        # SAFETY kill-switch: the automatic review loop is opt-in. When
+        # disabled we never spawn a background review thread. The plugin still
+        # loads and the panel renders safely for inspection.
+        if not getattr(self.config.display, "auto_review_enabled", False):
+            self.debug_log(
+                "Auto review flow is DISABLED (auto_review_enabled=False); "
+                "skipping automatic thread spawn.", "info")
             return
 
         if card is None:
@@ -246,13 +488,31 @@ class HandsFreeReviewer:
         if card is None:
             return
 
+        # --- P0 single-flight -------------------------------------------
+        # Rotate the session token (invalidating any in-flight thread from a
+        # previous card) and spawn exactly one new review thread bound to this
+        # card. The previous thread aborts at its next checkpoint instead of
+        # racing with the new one. Interrupt any in-flight audio so the old
+        # thread releases the audio lock promptly (otherwise the new thread
+        # could block for up to max_recording_time).
         self._current_card = card
+        token = self._next_token(card.id)
         self._processing = True
+        try:
+            self.stt.stop_recording()
+        except Exception:
+            pass
+        try:
+            self.tts.stop()
+        except Exception:
+            pass
+        self.debug_log(
+            f"Spawning review thread for card #{card.id} (token={token})",
+            "info")
 
-        # Run in background thread to not block UI
         self._review_thread = threading.Thread(
             target=self._process_question,
-            args=(card,),
+            args=(card, token),
             daemon=True
         )
         self._review_thread.start()
@@ -262,8 +522,25 @@ class HandsFreeReviewer:
         # In hands-free mode, we handle everything ourselves
         pass
 
-    def _process_question(self, card: Card):
-        """Process a question card - read it and get user's answer."""
+    def _process_question(self, card: Card, token: int):
+        """Process a question card - read it and get user's answer.
+
+        ``token`` is the session token captured at spawn. The P0 run-safety
+        shell invalidates it whenever a newer card is shown or the plugin
+        stops, so this thread must abort at its next checkpoint if the token
+        no longer matches. All TTS/STT goes through ``_safe_speak`` /
+        ``_safe_listen`` (serialized + token-checked) and all destructive
+        actions (rating / bury) go through ``_card_bound``-guarded helpers, so
+        a stale thread can never race another or grade the wrong card.
+        """
+        # Stale-thread guard: if our token was already rotated/invalidated
+        # before we even started, do nothing.
+        if not self._is_valid(token):
+            self.debug_log(
+                f"Aborting review for card #{card.id}: session token invalid "
+                f"(token={token}, live={self._token}).", "warning")
+            return
+
         try:
             self.debug_log(f"Processing card #{card.id}", "info")
 
@@ -316,31 +593,43 @@ class HandsFreeReviewer:
                 if ease_text:
                     self.debug_log(f"TTS: Speaking ease '{ease_text}'", "tts")
                     # Default rate for ease
-                    self.tts.set_rate(self.config.tts.rate)
-                    self.tts.speak(ease_text, blocking=True)
+                    if not self._safe_speak(ease_text, token,
+                                            rate=self.config.tts.rate):
+                        return
 
             # Read the question (front rate)
             if self._front_text:
                 self.debug_log(f"TTS: Speaking question", "tts")
-                self.tts.set_rate(self.config.tts.front_rate)
-                self.tts.speak(self._front_text, blocking=True)
+                self._update_user_panel(
+                    status="正在朗读题目",
+                    output_state="speaking", input_state="idle")
+                if not self._safe_speak(self._front_text, token,
+                                        rate=self.config.tts.front_rate):
+                    return
 
-            if not self.is_active:
+            if not self._is_valid(token):
                 return
+
+            self._update_user_panel(
+                status="请开始回答", output_state="idle")
+            self._nl_panel_updated = False
 
             # Start listening for user's answer (no prompt - just listen)
             self.debug_log(f"STT: Listening for answer...", "stt")
-            user_answer = self.stt.listen_and_recognize(
+            user_answer = self._safe_listen(
+                token,
                 on_recording_start=self._on_recording_start,
                 on_recording_end=self._on_recording_end,
             )
+            if not self._is_valid(token):
+                return
 
             # Show what was recognized on screen (debug)
             self._show_recognized_text(user_answer)
             self.debug_log(
                 f"STT: Recognized: '{user_answer or '(nothing)'}'", "stt")
 
-            if not self.is_active:
+            if not self._is_valid(token):
                 return
 
             # Check for voice commands (STOP, SKIP, NEXT, DISABLE)
@@ -360,27 +649,38 @@ class HandsFreeReviewer:
                     self.stop()
                     return
                 elif voice_command in ("skip", "next"):
-                    self._skip_card()
+                    # Bury the current card (明天再来). Guarded so a stale
+                    # thread can't bury a card the user has since navigated to.
+                    self._bury_card(token, card.id)
                     return
 
             # Check if user said a rating number instead of an answer
             voice_rating = self._parse_voice_rating(
                 user_answer) if user_answer else None
+            if voice_rating is None and user_answer:
+                # Fallback: let the LLM interpret free-form self-assessment
+                voice_rating = self._parse_natural_language_rating(
+                    user_answer, answer_is_shown=False)
 
             if voice_rating:
                 # User said "1", "2", "3", or "4" - use as manual rating
                 self.debug_log(
                     f"Manual rating detected: {voice_rating}", "info")
+                if not self._nl_panel_updated:
+                    self._update_user_panel(
+                        ai=f"手动评分：{self._rating_label(voice_rating)}",
+                        ai_state="ready")
                 self._show_rating_indicator(voice_rating)
 
                 # Read the correct answer so they can learn
                 if voice_rating < 3 and self._back_text:
                     answer_prefix = self._get_localized_prompt("answer_was")
-                    self.tts.set_rate(self.config.tts.back_rate)
-                    self.tts.speak(
-                        f"{answer_prefix} {self._back_text}", blocking=True)
+                    if not self._safe_speak(
+                            f"{answer_prefix} {self._back_text}", token,
+                            rate=self.config.tts.back_rate):
+                        return
 
-                self._apply_rating(voice_rating)
+                self._apply_rating(voice_rating, token, card.id)
 
             elif user_answer:
                 # Score the answer
@@ -394,18 +694,23 @@ class HandsFreeReviewer:
                     )
                     self.debug_log(
                         f"Score: {score:.2f} → Rating: {rating}", "scoring")
+                    self._update_user_panel(
+                        ai=f"语义评分 score={score:.2f} → {self._rating_label(rating)}",
+                        ai_state="ready")
                 except Exception as e:
                     self.debug_log(f"Grading ERROR: {e}", "error")
-                    self.tts.speak(self._get_localized_prompt(
-                        "grading_error"), blocking=True)
-                    self._skip_card()
+                    if not self._safe_speak(
+                            self._get_localized_prompt("grading_error"), token):
+                        return
+                    self._bury_card(token, card.id)
                     return
 
                 # Announce result (if enabled)
                 if self.config.announcement.enabled:
                     result_text = self._get_rating_announcement(rating)
                     if result_text:  # Only speak if there's something to say
-                        self.tts.speak(result_text, blocking=True)
+                        if not self._safe_speak(result_text, token):
+                            return
 
                 # Show visual indicator
                 self._show_rating_indicator(rating)
@@ -413,63 +718,83 @@ class HandsFreeReviewer:
                 # Also read the correct answer if wrong
                 if rating < 3 and self._back_text:
                     answer_prefix = self._get_localized_prompt("answer_was")
-                    self.tts.set_rate(self.config.tts.back_rate)
-                    self.tts.speak(
-                        f"{answer_prefix} {self._back_text}", blocking=True)
+                    if not self._safe_speak(
+                            f"{answer_prefix} {self._back_text}", token,
+                            rate=self.config.tts.back_rate):
+                        return
 
                 # Apply rating
-                self._apply_rating(rating)
+                self._apply_rating(rating, token, card.id)
             else:
                 # No answer detected - show answer first, then prompt for rating
+                if not self._card_bound(token, card.id):
+                    return
                 mw.taskman.run_on_main(self._show_answer)
 
                 # Brief pause to let user see the answer
                 import time
                 time.sleep(0.5)
 
+                # Re-check: the user may have navigated away during the pause.
+                if not self._card_bound(token, card.id):
+                    return
+
                 # Read the correct answer
                 if self._back_text:
                     answer_prefix = self._get_localized_prompt("answer_was")
-                    self.tts.set_rate(self.config.tts.back_rate)
-                    self.tts.speak(
-                        f"{answer_prefix} {self._back_text}", blocking=True)
+                    if not self._safe_speak(
+                            f"{answer_prefix} {self._back_text}", token,
+                            rate=self.config.tts.back_rate):
+                        return
 
                 # Now prompt for rating
-                self.tts.speak(self._get_localized_prompt(
-                    "say_rating_or_skip"), blocking=True)
+                if not self._safe_speak(
+                        self._get_localized_prompt("say_rating_or_skip"), token):
+                    return
+                self._update_user_panel(status="请说出评分（1-4）")
+                self._nl_panel_updated = False
 
                 # Listen for rating
-                rating_response = self.stt.listen_and_recognize(
+                rating_response = self._safe_listen(
+                    token,
                     on_recording_start=self._on_recording_start,
                     on_recording_end=self._on_recording_end,
                 )
+                if not self._is_valid(token):
+                    return
 
                 # Show what was recognized (debug)
                 self._show_recognized_text(rating_response)
 
-                if not self.is_active:
+                if not self._is_valid(token):
                     return
 
                 voice_rating = self._parse_voice_rating(
                     rating_response) if rating_response else None
+                if voice_rating is None and rating_response:
+                    # Fallback: user is choosing a rating, be more aggressive
+                    voice_rating = self._parse_natural_language_rating(
+                        rating_response, answer_is_shown=True)
 
                 if voice_rating:
                     self._show_rating_indicator(voice_rating)
-                    self._apply_rating_after_answer(voice_rating)
+                    self._apply_rating_after_answer(voice_rating, token, card.id)
                 else:
-                    # Still no rating - skip this card
-                    self.tts.speak(self._get_localized_prompt(
-                        "skipping"), blocking=True)
-                    self._skip_card()
+                    # Still no rating - skip this card (bury = 明天再来)
+                    if not self._safe_speak(
+                            self._get_localized_prompt("skipping"), token):
+                        return
+                    self._bury_card(token, card.id)
 
         except Exception as e:
             from .utils.logger import log_exception
             log_exception(e, f"_process_question card={card.id}")
             self.debug_log(f"Error processing question: {e}", "error")
             try:
-                self.tts.speak(self._get_localized_prompt(
-                    "error_skip"), blocking=True)
-                self._skip_card()
+                if not self._safe_speak(
+                        self._get_localized_prompt("error_skip"), token):
+                    return
+                self._bury_card(token, card.id)
             except Exception as e2:
                 log_exception(e2, "_process_question - error recovery")
 
@@ -583,6 +908,8 @@ class HandsFreeReviewer:
 
     def _on_recording_start(self):
         """Called when recording starts."""
+        # Update the user-facing status panel
+        self._update_user_panel(status="正在听你说", input_state="listening")
         # Show recording indicator (with debug level display if enabled)
         show_recording = self.config.display.show_recording_indicator
         show_audio_monitor = self.config.display.show_audio_level_monitor
@@ -643,6 +970,9 @@ class HandsFreeReviewer:
 
     def _on_recording_end(self):
         """Called when recording ends."""
+        # Update the user-facing status panel
+        self._update_user_panel(
+            status="正在识别语音", input_state="recognizing")
         # Stop debug monitor
         self._stop_debug_audio_monitor()
 
@@ -661,13 +991,24 @@ class HandsFreeReviewer:
 
     def _show_recognized_text(self, text: Optional[str]):
         """Show the recognized text on screen for debugging."""
-        # Check if display is enabled
+        # The right-side panel's "最近识别" must ALWAYS reflect the latest
+        # utterance — it is independent of the (legacy) centered overlay
+        # toggle below. Updating it first guarantees the panel never lags
+        # behind just because the old overlay is turned off.
+        self._update_user_panel(
+            heard=text if text else "(没听清)", input_state="idle")
+
+        # The centered on-screen overlay is an optional, separate display.
         if not self.config.display.show_user_answer:
-            print(f"[STT Debug] Recognized: {text if text else '(nothing)'}")
+            # Route through debug_log so user speech is never printed raw to
+            # the Windows console (avoids UnicodeEncodeError) and still lands
+            # in the file log / debug terminal.
+            self.debug_log(
+                f"STT: Recognized: {text if text else '(nothing)'}", "stt")
             return
-            
+
         recognized = text if text else "(nothing recognized)"
-        print(f"[STT Debug] Recognized: {recognized}")
+        self.debug_log(f"STT: Recognized: {recognized}", "stt")
 
         def show_text():
             if mw and mw.web:
@@ -728,6 +1069,262 @@ class HandsFreeReviewer:
     def _stop_debug_audio_monitor(self):
         """Stop the debug audio monitor."""
         self._debug_monitor_active = False
+
+    # ------------------------------------------------------------------
+    # User-facing guidance & status panel
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _rating_label(rating: int) -> str:
+        """Chinese label for an Anki ease rating (1-4)."""
+        return {
+            1: "重来",
+            2: "困难",
+            3: "良好",
+            4: "简单",
+        }.get(rating, str(rating))
+
+    def _show_user_panel(self):
+        """Inject the hands-free runtime status panel (right side).
+
+        Layout:
+          * Title bar: name + 4 mini status dots + collapse/expand toggle
+            (top-right only — no bottom collapse button).
+          * Body: a "运行状态" lamp area (自动/输入/输出/AI), a "当前发生了
+           什么" event area (最近识别 / AI 判断 / 操作结果), and four buttons
+           (马上重来 / 明天再来 / 停止朗读 / 关闭自动复习). The old ambiguous
+           skip button is gone — its semantics are now split into the two
+           explicit buttons above.
+        """
+        self._user_panel_visible = True
+        collapsed = bool(self._user_panel_collapsed)
+
+        # Initial lamp colors/labels are projected from the single source of
+        # truth (self._panel_state), so a rebuilt panel reflects the latest
+        # real state instead of hardcoded defaults.
+        ps0 = self._panel_state
+        auto_c, auto_l = _panel_status_lamp("auto", ps0["auto"])
+        inp_c, inp_l = _panel_status_lamp("input", ps0["input"])
+        out_c, out_l = _panel_status_lamp("output", ps0["output"])
+        ai_c, ai_l = _panel_status_lamp("ai", ps0["ai"])
+        status_text = ps0["status"]
+
+        # Recognition language label (helps confirm Chinese STT is active).
+        _lang_labels = {
+            "zh-CN": "中文 zh-CN", "zh": "中文 zh-CN",
+            "en-US": "英语 en-US", "en": "英语 en-US",
+            "de-DE": "德语 de-DE", "de": "德语 de-DE",
+        }
+        _stt_cfg = getattr(getattr(self, "config", None), "stt", None)
+        stt_lang = getattr(_stt_cfg, "language", None)
+        stt_lang_label = _lang_labels.get(stt_lang, stt_lang or "未知")
+
+        def lamp_row(key, color, label):
+            return (
+                '<div style="display:flex;align-items:center;gap:6px;'
+                'margin-bottom:3px;">'
+                f'<span id="hf-dot-{key}" style="width:9px;height:9px;'
+                f'border-radius:50%;background:{color};display:inline-block;">'
+                '</span>'
+                f'<span id="hf-lbl-{key}" style="font-size:12px;color:#e6e6e6;">'
+                f'{label}</span></div>'
+            )
+
+        def mini_dot(key, color):
+            return (
+                f'<span id="hf-dot-mini-{key}" style="width:7px;height:7px;'
+                f'border-radius:50%;background:{color};display:inline-block;">'
+                '</span>'
+            )
+
+        body_display = "none" if collapsed else "block"
+        toggle_text = "展开" if collapsed else "折叠"
+
+        html = f'''
+            <div style="padding:8px 10px;background:#222a38;border-bottom:1px solid #2c3340;border-radius:10px 10px 0 0;display:flex;justify-content:space-between;align-items:center;gap:8px;cursor:pointer;" onclick="pycmd('hf_toggle_panel')">
+                <span style="font-weight:bold;color:#7fd1ff;font-size:13px;">🎧 Hands-Free</span>
+                <span style="display:flex;gap:5px;align-items:center;">
+                    {mini_dot("auto", auto_c)}
+                    {mini_dot("input", inp_c)}
+                    {mini_dot("output", out_c)}
+                    {mini_dot("ai", ai_c)}
+                </span>
+                <span id="hf-up-toggle" style="color:#88a;font-size:11px;white-space:nowrap;">{toggle_text}</span>
+            </div>
+            <div id="hf-up-body" style="padding:10px 12px;display:{body_display};">
+                <div id="hf-up-status" style="background:#0e63ff22;border-left:3px solid #0e63ff;padding:6px 8px;border-radius:4px;margin-bottom:8px;font-weight:bold;">状态：{status_text}</div>
+                <div style="font-size:11px;color:#9aa4b2;margin-bottom:8px;">识别语言：{stt_lang_label}</div>
+
+                <div style="color:#9aa4b2;font-size:11px;margin-bottom:3px;">运行状态</div>
+                <div style="background:#0e63ff11;border:1px solid #2c3340;border-radius:6px;padding:6px 8px;margin-bottom:8px;">
+                    {lamp_row("auto", auto_c, "自动：" + auto_l)}
+                    {lamp_row("input", inp_c, "输入：" + inp_l)}
+                    {lamp_row("output", out_c, "输出：" + out_l)}
+                    {lamp_row("ai", ai_c, "AI：" + ai_l)}
+                </div>
+
+                <div style="color:#9aa4b2;font-size:11px;margin-bottom:3px;">当前发生了什么</div>
+                <div style="margin-bottom:8px;font-size:12px;line-height:1.6;">
+                    最近识别：<span id="hf-up-heard" style="color:#7CFFB2;">—</span><br>
+                    AI 判断：<span id="hf-up-ai" style="color:#FFD479;">—</span><br>
+                    操作结果：<span id="hf-up-action" style="color:#7fd1ff;">—</span>
+                </div>
+
+                <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                    <button onclick="pycmd('hf_again')" title="按 Anki 的“重来 / Again”：这张卡很快再来（不是搁置）" style="flex:1;min-width:80px;padding:6px;border:none;border-radius:6px;background:#e67e22;color:#fff;cursor:pointer;font-size:12px;">马上重来</button>
+                    <button onclick="pycmd('hf_bury')" title="搁置当前卡，今天不再出现，之后再复习" style="flex:1;min-width:80px;padding:6px;border:none;border-radius:6px;background:#8e6c00;color:#fff;cursor:pointer;font-size:12px;">明天再来</button>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">
+                    <button onclick="pycmd('hf_stop_tts')" title="只停止当前朗读的声音，不退出 Hands-Free" style="flex:1;min-width:60px;padding:6px;border:none;border-radius:6px;background:#555;color:#fff;cursor:pointer;font-size:12px;">停止朗读</button>
+                </div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;">
+                    <button onclick="pycmd('hf_close')" title="退出 Hands-Free 自动复习，回到普通 Anki（不是暂停）" style="flex:1 1 100%;padding:6px;border:none;border-radius:6px;background:#e74c3c;color:#fff;cursor:pointer;font-size:12px;">关闭自动复习</button>
+                </div>
+            </div>
+        '''
+
+        def show_panel():
+            if not (mw and mw.web):
+                return
+            js = (
+                '(function(){'
+                'let old=document.getElementById("hf-user-panel");'
+                'if(old)old.remove();'
+                'let panel=document.createElement("div");'
+                'panel.id="hf-user-panel";'
+                'panel.style.cssText="position:fixed;top:10px;right:10px;'
+                'width:300px;max-height:90vh;overflow-y:auto;'
+                'background:rgba(20,24,33,0.95);color:#e6e6e6;font-size:13px;'
+                'line-height:1.5;border-radius:10px;z-index:9997;'
+                'box-shadow:0 4px 20px rgba(0,0,0,0.5);border:1px solid #2c3340;";'
+                'panel.innerHTML=' + repr(html) + ';'
+                'document.body.appendChild(panel);'
+                '})();'
+            )
+            mw.web.eval(js)
+        mw.taskman.run_on_main(show_panel)
+
+    def _hide_user_panel(self):
+        """Remove the hands-free guidance/status panel."""
+        self._user_panel_visible = False
+
+        def hide_panel():
+            if mw and mw.web:
+                mw.web.eval(
+                    'document.getElementById("hf-user-panel")?.remove();')
+        mw.taskman.run_on_main(hide_panel)
+
+    def _update_user_panel(self, status=None, heard=None, ai=None, action=None,
+                           auto_state=None, input_state=None,
+                           output_state=None, ai_state=None):
+        """Update the runtime status panel.
+
+        Only the provided fields are changed; unprovided fields keep their
+        previous value (stored in ``self._panel_state``). The ``*_state``
+        arguments drive the colored status lamps; ``status``/``heard``/
+        ``ai``/``action`` are the text fields. All text is written via
+        ``textContent`` (through ``_js_escape``) so user-supplied content can
+        never break the injected JS.
+
+        ``self._panel_state`` is the single source of truth: it is always
+        updated first, even if the panel is not currently visible. The DOM is
+        only a projection of this state, so a hidden / not-yet-built / rebuilt
+        panel must never cause the latest status to be dropped.
+        """
+        # 1) Always persist to the single source of truth first.
+        ps = self._panel_state
+        if auto_state is not None:
+            ps["auto"] = auto_state
+        if input_state is not None:
+            ps["input"] = input_state
+        if output_state is not None:
+            ps["output"] = output_state
+        if ai_state is not None:
+            ps["ai"] = ai_state
+        if status is not None:
+            ps["status"] = status
+        if heard is not None:
+            ps["heard"] = heard
+        if ai is not None:
+            ps["ai_text"] = ai
+        if action is not None:
+            ps["action"] = action
+
+        # 2) Only the DOM projection is gated by visibility.
+        if not self._user_panel_visible:
+            return
+
+        js = self._panel_status_js()
+
+        def update():
+            if mw and mw.web:
+                mw.web.eval(js)
+        mw.taskman.run_on_main(update)
+
+    def _panel_status_js(self):
+        """Build the JS that repaints the status lamps + event fields.
+
+        Reads ``self._panel_state`` so unprovided fields are preserved between
+        updates. Lamp colors are constant hex strings; all user-supplied text
+        goes through ``_js_escape`` and is written via ``textContent``.
+        """
+        ps = self._panel_state
+        auto_c, auto_l = _panel_status_lamp("auto", ps["auto"])
+        inp_c, inp_l = _panel_status_lamp("input", ps["input"])
+        out_c, out_l = _panel_status_lamp("output", ps["output"])
+        ai_c, ai_l = _panel_status_lamp("ai", ps["ai"])
+
+        def dot(key, color):
+            # Update both the body dot and the header mini dot.
+            return (
+                f'var d=document.getElementById("hf-dot-{key}");'
+                f'if(d)d.style.background="{color}";'
+                f'var dm=document.getElementById("hf-dot-mini-{key}");'
+                f'if(dm)dm.style.background="{color}";'
+            )
+
+        def lbl(key, text):
+            return (
+                f'var t=document.getElementById("hf-lbl-{key}");'
+                f'if(t)t.textContent="{_js_escape(text)}";'
+            )
+
+        js = "(function(){"
+        js += dot("auto", auto_c) + dot("input", inp_c)
+        js += dot("output", out_c) + dot("ai", ai_c)
+        js += lbl("auto", "自动：" + auto_l)
+        js += lbl("input", "输入：" + inp_l)
+        js += lbl("output", "输出：" + out_l)
+        js += lbl("ai", "AI：" + ai_l)
+        js += (f'var s=document.getElementById("hf-up-status");'
+               f'if(s)s.textContent="状态：{_js_escape(ps["status"])}";')
+        js += (f'var h=document.getElementById("hf-up-heard");'
+               f'if(h)h.textContent="{_js_escape(ps["heard"])}";')
+        js += (f'var a=document.getElementById("hf-up-ai");'
+               f'if(a)a.textContent="{_js_escape(ps["ai_text"])}";')
+        js += (f'var ac=document.getElementById("hf-up-action");'
+               f'if(ac)ac.textContent="{_js_escape(ps["action"])}";')
+        js += "})();"
+        return js
+
+    def _set_panel_collapsed(self, collapsed: bool):
+        """Collapse or expand the panel body via JS."""
+        self._user_panel_collapsed = bool(collapsed)
+        label = "展开" if collapsed else "折叠"
+
+        def apply():
+            if mw and mw.web:
+                mw.web.eval(
+                    '(function(){'
+                    'let b=document.getElementById("hf-up-body");'
+                    f'if(b)b.style.display={("none" if collapsed else "block")!r};'
+                    'let t=document.getElementById("hf-up-toggle");'
+                    f'if(t)t.textContent={label!r};'
+                    '})();')
+        mw.taskman.run_on_main(apply)
+
+    def _toggle_user_panel(self):
+        """Toggle collapsed state of the user panel."""
+        self._set_panel_collapsed(not self._user_panel_collapsed)
 
     def _show_debug_panel(self):
         """Show the debug terminal panel on the left side of the screen."""
@@ -896,6 +1493,16 @@ class HandsFreeReviewer:
         - German words: "eins", "zwei", "drei", "vier"
         - Rating names: "again", "hard", "good", "easy"
         - German names: "nochmal", "schwer", "gut", "leicht"
+        - Chinese digits: "一/二/三/四" (and formal "壹/贰/叁/肆")
+        - Chinese rating names: "再来/不会/困难/好/简单/..." (see maps below)
+
+        Chinese has no whitespace, so in addition to exact/token matching we
+        also do a substring match with a boundary guard (a CJK keyword only
+        counts when it sits at a string edge or next to a non-CJK char) to
+        avoid over-triggering inside unrelated words (e.g. "很好用" should not
+        score 3 just because it contains "好"). Single-char Chinese digits are
+        further guarded so they only fire on short text or with context such
+        as "打三分" / "我选四".
 
         Returns:
             Rating 1-4 or None if not recognized
@@ -903,9 +1510,10 @@ class HandsFreeReviewer:
         if not text:
             return None
 
-        text = text.lower().strip()
+        text = text.strip()
+        low = text.lower()
 
-        # Direct number matches
+        # --- 1) Exact + whitespace-token match (case-insensitive) ---
         rating_map = {
             # Digits
             "1": 1, "2": 2, "3": 3, "4": 4,
@@ -919,16 +1527,62 @@ class HandsFreeReviewer:
             "nochmal": 1, "schwer": 2, "gut": 3, "leicht": 4,
             # Common mishearings
             "won": 1, "to": 2, "too": 2, "for": 4,
+            # Chinese formal digits
+            "壹": 1, "贰": 2, "叁": 3, "肆": 4,
+            # Chinese rating names (phrases / multi-char)
+            "再来": 1, "重来": 1, "不会": 1, "忘了": 1,
+            "困难": 2, "模糊": 2, "有点会": 2,
+            "好": 3, "会": 3, "正确": 3, "记得": 3,
+            "简单": 4, "容易": 4, "太简单": 4, "熟练": 4,
+            # Single-char Chinese digits
+            "一": 1, "二": 2, "三": 3, "四": 4,
         }
 
-        # Check for exact match
-        if text in rating_map:
-            return rating_map[text]
+        if low in rating_map:
+            return rating_map[low]
 
-        # Check if the text contains a rating keyword
-        for keyword, rating in rating_map.items():
-            if keyword in text.split():
+        for tok in low.split():
+            if tok in rating_map:
+                return rating_map[tok]
+
+        # --- 2) Chinese rating-name substring with boundary guard ---
+        # Boundary = at string edge OR adjacent char is not CJK. This prevents
+        # e.g. "好" inside "很好用" from matching, while still matching "好"
+        # alone or "这个太简单" (简单 at end).
+        def _is_cjk(ch: str) -> bool:
+            return "一" <= ch <= "鿿"
+
+        rating_substrings = [
+            ("太简单", 4), ("有点会", 2), ("重来", 1), ("不会", 1),
+            ("忘了", 1), ("再来", 1), ("困难", 2), ("模糊", 2),
+            ("正确", 3), ("记得", 3), ("简单", 4), ("容易", 4),
+            ("熟练", 4), ("难", 2), ("好", 3), ("会", 3),
+        ]
+        for kw, rating in rating_substrings:
+            idx = low.find(kw)
+            if idx < 0:
+                continue
+            # Multi-char phrases (e.g. "太简单", "不会") are specific enough to
+            # match anywhere in the utterance.
+            if len(kw) >= 2:
                 return rating
+            # Single-char keywords (好/会/难) only fire when not enclosed by
+            # other CJK chars, to avoid e.g. "很好用" being scored 3.
+            prev_ok = idx == 0 or not _is_cjk(low[idx - 1])
+            end = idx + 1
+            nxt_ok = end >= len(low) or not _is_cjk(low[end])
+            if prev_ok and nxt_ok:
+                return rating
+
+        # --- 3) Single-char Chinese digits with context guard ---
+        # Avoid firing on e.g. "不是三" (no context). Only trigger when the
+        # text is very short or contains a context word like 分/给/选/打/张.
+        digit_map = {"一": 1, "二": 2, "三": 3, "四": 4}
+        digit_context = set("分给选打张我这你")
+        for d, rating in digit_map.items():
+            if d in low:
+                if len(low) <= 2 or any(c in digit_context for c in low):
+                    return rating
 
         return None
 
@@ -968,23 +1622,126 @@ class HandsFreeReviewer:
 
         return None
 
-    def _apply_rating(self, rating: int):
-        """Apply the rating to the current card."""
+    def _parse_natural_language_rating(
+        self, text: str, answer_is_shown: bool = False
+    ) -> Optional[int]:
+        """Fallback: ask the LLM to map free-form speech to an Anki rating.
+
+        Returns 1-4 only when the LLM is confident the user meant to rate;
+        otherwise returns ``None`` so the original flow continues. Requires the
+        ``natural_language_rating_enabled`` config flag and a usable LLM key.
+        """
+        if not self.config.scoring.natural_language_rating_enabled:
+            return None
+        if not text:
+            return None
+
+        self.debug_log(
+            f"Natural rating classifier: text='{text}' "
+            f"answer_is_shown={answer_is_shown}", "info")
+        self._nl_panel_updated = False
+        # Mark the AI lamp as "thinking" before the (potentially slow) LLM call.
+        self._update_user_panel(ai_state="thinking", ai="AI 判断：正在判断…")
+        try:
+            result = self.scoring.classify_rating_intent(
+                text, answer_is_shown=answer_is_shown)
+        except Exception as e:  # noqa: BLE001 - never break the review loop
+            self.debug_log(f"Natural rating classifier error: {e}", "error")
+            self._update_user_panel(
+                ai="AI 判断：调用失败（网络/配置）", ai_state="error")
+            self._nl_panel_updated = True
+            return None
+
+        if not result:
+            self.debug_log("Natural rating ignored: no result", "info")
+            self._update_user_panel(
+                ai="AI 判断：未识别为评分意图", ai_state="ignored")
+            self._nl_panel_updated = True
+            return None
+
+        intent = result.get("intent")
+        rating = result.get("rating")
+        confidence = result.get("confidence", 0.0)
+        self.debug_log(
+            f"Natural rating classifier result: intent={intent} "
+            f"rating={rating} confidence={confidence}", "info")
+
+        if (intent == "rate"
+                and rating in (1, 2, 3, 4)
+                and isinstance(confidence, (int, float))
+                and confidence >= self.config.scoring.natural_language_rating_threshold):
+            self.debug_log(f"Natural rating applied: {rating}", "info")
+            self._update_user_panel(
+                ai=f"AI 判断：判定为 {rating} {self._rating_label(rating)}"
+                   f"（置信度 {confidence:.2f}）",
+                ai_state="ready")
+            self._nl_panel_updated = True
+            return int(rating)
+
+        self.debug_log(
+            f"Natural rating ignored: intent={intent} "
+            f"confidence={confidence}", "info")
+        self._update_user_panel(
+            ai=f"AI 判断：intent={intent} confidence={confidence:.2f}"
+               f"（未达评分阈值，当作答题）",
+            ai_state="ignored")
+        self._nl_panel_updated = True
+        return None
+
+    def _apply_rating(self, rating: int, token=None, card_id=None):
+        """Apply the rating to the current card.
+
+        When ``token``/``card_id`` are supplied (auto-flow), the destructive
+        rating is only applied if the session is still valid AND the reviewer
+        is still showing the exact card this thread processed. Re-checked
+        inside the main-thread closure too, since the card may change between
+        the background guard and execution.
+        """
+        if token is not None and not self._card_bound(token, card_id):
+            self.debug_log(
+                f"Rating {rating} skipped: card #{card_id} no longer current.",
+                "warning")
+            return
+        self._update_user_panel(
+            action=f"已按：{self._rating_label(rating)}",
+            status=f"已按：{self._rating_label(rating)}",
+            ai_state="ready")
+
         def do_rating():
-            if mw.reviewer and mw.reviewer.card and mw.state == "review":
-                # First show the answer (required by Anki)
-                self._reviewer_show_answer()
-                # Then apply the rating
-                self._reviewer_answer_card(rating)
+            if (mw.reviewer is None or mw.reviewer.card is None
+                    or mw.state != "review"):
+                return
+            # Re-check binding inside the main-thread closure.
+            if card_id is not None and mw.reviewer.card.id != card_id:
+                return
+            # First show the answer (required by Anki)
+            self._reviewer_show_answer()
+            # Then apply the rating
+            self._reviewer_answer_card(rating)
 
         mw.taskman.run_on_main(do_rating)
 
-    def _apply_rating_after_answer(self, rating: int):
+    def _apply_rating_after_answer(self, rating: int, token=None, card_id=None):
         """Apply the rating when answer is already shown."""
+        if token is not None and not self._card_bound(token, card_id):
+            self.debug_log(
+                f"Rating {rating} skipped: card #{card_id} no longer current.",
+                "warning")
+            return
+        self._update_user_panel(
+            action=f"已按：{self._rating_label(rating)}",
+            status=f"已按：{self._rating_label(rating)}",
+            ai_state="ready")
+
         def do_rating():
-            if mw.reviewer and mw.reviewer.card and mw.state == "review":
-                # Answer is already shown, just apply rating
-                self._reviewer_answer_card(rating)
+            if (mw.reviewer is None or mw.reviewer.card is None
+                    or mw.state != "review"):
+                return
+            # Re-check binding inside the main-thread closure.
+            if card_id is not None and mw.reviewer.card.id != card_id:
+                return
+            # Answer is already shown, just apply rating
+            self._reviewer_answer_card(rating)
 
         mw.taskman.run_on_main(do_rating)
 
@@ -1042,13 +1799,61 @@ class HandsFreeReviewer:
 
         mw.taskman.run_on_main(show_error)
 
-    def _skip_card(self):
-        """Skip the current card by burying it."""
-        def do_skip():
+    def _mark_again(self, token=None, card_id=None):
+        """Grade the current card as Anki 'Again' (ease 1).
+
+        Mirrors pressing the Anki "重来 / Again" button: the card comes back
+        soon (it is NOT buried). If the answer is not yet revealed, show it
+        first (Anki requires this before grading), then answer with ease 1.
+        When ``token``/``card_id`` are supplied (auto-flow), the action is
+        skipped unless the session is still valid and bound to that exact card.
+        """
+        if token is not None and not self._card_bound(token, card_id):
+            self.debug_log(
+                "马上重来 skipped: card no longer current (stale thread).",
+                "warning")
+            return
+        self._update_user_panel(
+            action="已按：重来", status="已标记重来", ai_state="ready")
+
+        def do_again():
+            if not (mw.reviewer and mw.reviewer.card
+                    and mw.state == "review"):
+                return
+            # Re-check binding inside the main-thread closure.
+            if card_id is not None and mw.reviewer.card.id != card_id:
+                return
+            # Reveal the answer first if we're still on the question side.
+            if getattr(mw.reviewer, "state", None) == "question":
+                self._reviewer_show_answer()
+            self._reviewer_answer_card(1)
+
+        mw.taskman.run_on_main(do_again)
+
+    def _bury_card(self, token=None, card_id=None):
+        """Bury the current card so it won't appear again today ('明天再来').
+        When ``token``/``card_id`` are supplied (auto-flow), the bury is
+        skipped unless the session is still valid and bound to that exact card,
+        so a stale thread can't bury the wrong card.
+        """
+        if token is not None and not self._card_bound(token, card_id):
+            self.debug_log(
+                "明天再来 skipped: card no longer current (stale thread).",
+                "warning")
+            return
+        self._update_user_panel(
+            action="已明天再来（搁置）",
+            status="已搁置当前卡，今天不再出现",
+            ai_state="ready")
+
+        def do_bury():
             if mw.reviewer.card and mw.state == "review":
-                # Bury the card (will come back tomorrow)
+                # Re-check binding inside the main-thread closure.
+                if card_id is not None and mw.reviewer.card.id != card_id:
+                    return
                 mw.reviewer.bury_current_card()
-        mw.taskman.run_on_main(do_skip)
+
+        mw.taskman.run_on_main(do_bury)
 
     def _get_localized_prompt(self, key: str) -> str:
         """Get a localized prompt based on TTS language."""

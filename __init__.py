@@ -32,6 +32,12 @@ setup_logger()
 install_exception_handler()
 log_info("Hands-Free Anki addon loaded")
 
+# Log the actual load path + a runtime marker so it is unambiguous which
+# copy of the addon Anki loaded (guards against duplicate addon copies).
+ADDON_RUNTIME_MARKER = "hands_free_anki_junction_ocr_fix_20260719"
+log_info(f"Hands-Free Anki addon loaded from: {_addon_dir}")
+log_info(f"Runtime marker: {ADDON_RUNTIME_MARKER}")
+
 
 # Global instance (lazily initialized)
 hands_free_reviewer = None
@@ -230,6 +236,77 @@ def _handle_pycmd(handled, message, context):
     if message == "hf_show_ocr_help":
         _show_ocr_install_help()
         return (True, None)
+
+    # User-panel button callbacks.
+    #
+    # IMPORTANT — distinct semantics, do NOT conflate them:
+    #   * hf_close (alias: hf_stop) = EXIT Hands-Free entirely (unhooks reviewer,
+    #       stops TTS/STT, hides panel, sets is_active=False). This is NOT a pause.
+    #   * hf_again (alias: hf_skip) = grade current card as Anki "Again" (ease 1);
+    #       the card comes back SOON. "hf_skip" is kept only as a backwards-
+    #       compatible alias remapped to 马上重来 (in speech, "跳过/不会" is
+    #       closer to "redo now" than to "bury"). Never touches is_active.
+    #   * hf_bury = bury current card (today only); Hands-Free stays active.
+    #   * hf_stop_tts = stop ONLY the current speech, Hands-Free stays active.
+    #   * hf_toggle_panel = collapse/expand the panel only.
+    # ``hf_stop`` is kept as a backwards-compatible alias for ``hf_close``.
+    if message in ("hf_close", "hf_stop", "hf_skip", "hf_again", "hf_bury",
+                   "hf_stop_tts", "hf_toggle_panel"):
+        global hands_free_reviewer
+        reviewer = hands_free_reviewer
+        if reviewer is None:
+            return handled
+        try:
+            if message in ("hf_close", "hf_stop"):
+                # Exit Hands-Free. stop() itself shows an explicit closing
+                # message on the panel before hiding it, so it never looks
+                # like a crash.
+                reviewer.stop()
+            elif message in ("hf_again", "hf_skip"):
+                # 马上重来: grade as Anki 'Again' (ease 1). The card comes back
+                # soon (NOT buried). NOTE: never touches is_active — Hands-Free
+                # keeps running and the next card resumes normally.
+                if message == "hf_skip":
+                    try:
+                        reviewer.debug_log(
+                            "Legacy 'hf_skip' remapped to 马上重来 (Again)",
+                            "info")
+                    except Exception:
+                        pass
+                try:
+                    reviewer.stt.stop_recording()
+                except Exception:
+                    pass
+                reviewer._processing = False
+                reviewer._mark_again()
+            elif message == "hf_bury":
+                # 明天再来: bury the current card (today only). Hands-Free
+                # stays active; the next card resumes normally.
+                try:
+                    reviewer.stt.stop_recording()
+                except Exception:
+                    pass
+                reviewer._processing = False
+                reviewer._bury_card()
+                reviewer._update_user_panel(
+                    status="已明天再来，等待下一张…",
+                    action="已明天再来")
+            elif message == "hf_stop_tts":
+                # Stop ONLY the audio. Never unhooks / never sets is_active.
+                try:
+                    reviewer.tts.stop()
+                    reviewer.tts.request_stop()
+                except Exception:
+                    pass
+                reviewer._update_user_panel(
+                    status="朗读已停止，可以说话",
+                    output_state="stopped", action="已停止朗读")
+            elif message == "hf_toggle_panel":
+                reviewer._toggle_user_panel()
+        except Exception as e:
+            print(f"[Hands-Free] pycmd '{message}' failed: {e}")
+        return (True, None)
+
     return handled
 
 

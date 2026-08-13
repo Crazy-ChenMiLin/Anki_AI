@@ -7,12 +7,29 @@ Uses lightweight text similarity methods that don't require heavy dependencies l
 from typing import Optional, Tuple
 import re
 import math
+import json
 from collections import Counter
 
 import requests
 
 from ..config import Config, ScoringConfig, LLMConfig, EmbeddingConfig
 from ..utils import is_online
+
+
+def _safe_console_text(text: str) -> str:
+    """Make text safe for the current stdout encoder (Windows GBK console).
+
+    Re-encodes using the active stdout encoding with 'backslashreplace' so
+    that characters like German 'ß' or CJK glyphs never raise
+    UnicodeEncodeError on print().
+    """
+    import sys
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        return text.encode(encoding, errors="backslashreplace").decode(
+            encoding, errors="replace")
+    except Exception:
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
 
 
 class ScoringService:
@@ -28,6 +45,7 @@ class ScoringService:
 
         self._openai_client = None
         self._anthropic_client = None
+        self._nvidia_client = None
         self._mistral_session: Optional[requests.Session] = None
         self._debug_logger = None  # Optional external logger
 
@@ -49,7 +67,7 @@ class ScoringService:
         # Log to debug panel if available
         if self._debug_logger:
             self._debug_logger(message, level)
-        print(f"[SCORING {level.upper()}] {message}")
+        print(_safe_console_text(f"[SCORING {level.upper()}] {message}"))
 
     def score_answer(
         self,
@@ -364,6 +382,8 @@ class ScoringService:
             return bool(self.llm_config.anthropic_api_key)
         elif provider == "mistral":
             return bool(self.llm_config.mistral_api_key)
+        elif provider == "nvidia":
+            return bool(self.llm_config.nvidia_api_key)
         elif provider == "ollama":
             return True  # Ollama doesn't need an API key
         return False
@@ -407,6 +427,10 @@ class ScoringService:
                 self._log(
                     f"Calling Mistral (model: {self.llm_config.mistral_model})", "ai")
                 return self._score_with_mistral(user_answer, expected_answer, front_content)
+            elif provider == "nvidia":
+                self._log(
+                    f"Calling NVIDIA NIM (model: {self.llm_config.nvidia_model})", "ai")
+                return self._score_with_nvidia(user_answer, expected_answer, front_content)
             elif provider == "ollama":
                 self._log(
                     f"Calling Ollama (model: {self.llm_config.ollama_model})", "ai")
@@ -443,6 +467,29 @@ class ScoringService:
 
         response = client.chat.completions.create(
             model=self.llm_config.openai_model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,
+            max_tokens=10
+        )
+
+        return self._parse_llm_score(response.choices[0].message.content)
+
+    def _score_with_nvidia(
+        self,
+        user_answer: str,
+        expected_answer: str,
+        front_content: str
+    ) -> float:
+        """Score using an NVIDIA NIM model (OpenAI-compatible chat completions)."""
+        client = self._get_nvidia_client()
+        if client is None:
+            return self._score_with_similarity(user_answer, expected_answer)
+
+        prompt = self._build_scoring_prompt(
+            front_content, expected_answer, user_answer)
+
+        response = client.chat.completions.create(
+            model=self.llm_config.nvidia_model,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.1,
             max_tokens=10
@@ -571,6 +618,205 @@ class ScoringService:
 
         return 0.5  # Default to middle score
 
+    # ------------------------------------------------------------------
+    # Natural-language rating classification (LLM)
+    # ------------------------------------------------------------------
+    _RATING_CLASSIFIER_PROMPT = """你是 Anki 复习评分指令分类器。
+
+任务：判断用户这句话是不是在选择 Anki 的四个评分按钮之一。
+
+四个按钮含义：
+1 = Again / 重来：用户不会、忘了、答错了、想重新学、想再来一遍。
+2 = Hard / 困难：用户有点会，但不稳、勉强、很吃力、部分想起来。
+3 = Good / 良好：用户基本会了、答对了、正常记得，但不是特别轻松。
+4 = Easy / 简单：用户非常熟、秒答、太简单、完全掌握。
+
+用户原话：
+{user_text}
+
+当前是否已经显示答案：
+{answer_is_shown}
+
+判断规则：
+- 如果用户明显是在表达自评或选择按钮，返回 intent="rate"。
+- 如果用户只是在回答卡片内容，而不是评分，返回 intent="answer"。
+- 如果不确定，返回 intent="unknown"。
+- 当 answer_is_shown=true 时，用户更可能是在评分。
+- 当 answer_is_shown=false 时，只有非常明确的自评语气才返回 rate。
+- 不要因为答案内容里出现“一、二、三、四、简单、困难”等词就误判。
+- 不要输出解释文字。
+
+只返回 JSON：
+{{
+  "intent": "rate" | "answer" | "unknown",
+  "rating": 1 | 2 | 3 | 4 | null,
+  "confidence": 0.0
+}}"""
+
+    def classify_rating_intent(
+        self, text: str, answer_is_shown: bool = False
+    ) -> Optional[dict]:
+        """Classify a free-form utterance as an Anki rating intent via LLM.
+
+        Returns a dict with keys ``intent`` (str), ``rating`` (int|None) and
+        ``confidence`` (float), or ``None`` when no usable result is produced.
+
+        Never raises: on any failure it logs and returns ``None`` so the caller
+        can fall back to the original flow.
+        """
+        if not text:
+            return None
+        if not self._has_api_key_for_provider(self.llm_config.provider):
+            self._log(
+                "Natural rating classifier skipped: no API key for "
+                f"provider '{self.llm_config.provider}'", "warning")
+            return None
+
+        prompt = self._RATING_CLASSIFIER_PROMPT.format(
+            user_text=text,
+            answer_is_shown="true" if answer_is_shown else "false",
+        )
+        self._log(
+            f"Natural rating classifier: text='{text}' "
+            f"answer_is_shown={answer_is_shown}", "scoring")
+
+        raw = self._llm_classify_text(prompt)
+        if not raw:
+            return None
+        return self._parse_rating_json(raw)
+
+    def _llm_classify_text(self, prompt: str) -> Optional[str]:
+        """Call the configured LLM provider and return the raw text response.
+
+        Reuses the same provider/client selection as the scoring path. Returns
+        ``None`` on missing key or any error (logged, never raised).
+        """
+        provider = self.llm_config.provider
+        try:
+            if provider == "openai":
+                client = self._get_openai_client()
+                if client is None:
+                    return None
+                resp = client.chat.completions.create(
+                    model=self.llm_config.openai_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.0,
+                    max_tokens=64,
+                )
+                return resp.choices[0].message.content
+            elif provider == "nvidia":
+                client = self._get_nvidia_client()
+                if client is None:
+                    return None
+                resp = client.chat.completions.create(
+                    model=self.llm_config.nvidia_model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.0,
+                    max_tokens=64,
+                )
+                return resp.choices[0].message.content
+            elif provider == "anthropic":
+                client = self._get_anthropic_client()
+                if client is None:
+                    return None
+                resp = client.messages.create(
+                    model=self.llm_config.anthropic_model,
+                    max_tokens=64,
+                    messages=[{"role": "user", "content": prompt}],
+                )
+                return resp.content[0].text
+            elif provider == "mistral":
+                api_key = self.llm_config.mistral_api_key
+                if not api_key:
+                    return None
+                session = self._get_mistral_session()
+                headers = {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                }
+                payload = {
+                    "model": self.llm_config.mistral_model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.0,
+                    "max_tokens": 64,
+                }
+                resp = session.post(
+                    "https://api.mistral.ai/v1/chat/completions",
+                    headers=headers, json=payload, timeout=30)
+                resp.raise_for_status()
+                data = resp.json()
+                choices = data.get("choices", [])
+                if not choices:
+                    return None
+                return choices[0].get("message", {}).get("content", "")
+            elif provider == "ollama":
+                import httpx
+                resp = httpx.post(
+                    f"{self.llm_config.ollama_base_url}/api/generate",
+                    json={
+                        "model": self.llm_config.ollama_model,
+                        "prompt": prompt,
+                        "stream": False,
+                        "options": {"temperature": 0.0},
+                    },
+                    timeout=30.0,
+                )
+                resp.raise_for_status()
+                return resp.json().get("response", "")
+        except Exception as e:  # noqa: BLE001 - never break the review loop
+            self._log(f"Natural rating LLM call failed: {e}", "error")
+            return None
+        return None
+
+    @staticmethod
+    def _parse_rating_json(raw: str) -> Optional[dict]:
+        """Extract and validate the rating-classifier JSON from LLM output.
+
+        Tolerates markdown code fences and surrounding prose. Returns ``None``
+        if no valid JSON object can be parsed.
+        """
+        if not raw:
+            return None
+        text = raw.strip()
+        # Strip ```json ... ``` fences if present
+        fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+        if fence:
+            text = fence.group(1).strip()
+        # Grab the first balanced-looking {...} block
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return None
+        blob = text[start:end + 1]
+        try:
+            data = json.loads(blob)
+        except (ValueError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+
+        intent = data.get("intent")
+        rating_raw = data.get("rating")
+        confidence = data.get("confidence", 0.0)
+
+        rating = None
+        if rating_raw is not None:
+            try:
+                rating = int(rating_raw)
+            except (ValueError, TypeError):
+                rating = None
+
+        try:
+            confidence = float(confidence)
+        except (ValueError, TypeError):
+            confidence = 0.0
+
+        return {
+            "intent": intent,
+            "rating": rating,
+            "confidence": confidence,
+        }
+
     def _score_to_rating(self, score: float) -> int:
         """Convert score to Anki rating (1-4)."""
         if score >= self.scoring_config.threshold_4:
@@ -589,6 +835,16 @@ class ScoringService:
             self._openai_client = OpenAI(
                 api_key=self.llm_config.openai_api_key)
         return self._openai_client
+
+    def _get_nvidia_client(self):
+        """Get an OpenAI-compatible client pointed at the NVIDIA NIM endpoint."""
+        if self._nvidia_client is None and self.llm_config.nvidia_api_key:
+            from openai import OpenAI
+            self._nvidia_client = OpenAI(
+                api_key=self.llm_config.nvidia_api_key,
+                base_url=self.llm_config.nvidia_base_url
+                or "https://integrate.api.nvidia.com/v1")
+        return self._nvidia_client
 
     def _get_anthropic_client(self):
         """Get Anthropic client."""
@@ -617,6 +873,7 @@ class ScoringService:
         """Clean up resources."""
         self._openai_client = None
         self._anthropic_client = None
+        self._nvidia_client = None
         if self._mistral_session is not None:
             self._mistral_session.close()
             self._mistral_session = None

@@ -14,6 +14,17 @@ from ..config import STTConfig, LLMConfig
 from ..utils import is_online
 
 
+def _safe_console_text(text: str) -> str:
+    """Make text safe for the current stdout encoder (Windows GBK console)."""
+    import sys
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        return text.encode(encoding, errors="backslashreplace").decode(
+            encoding, errors="replace")
+    except Exception:
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
+
+
 class STTService:
     """
     Speech-to-Text service with Voice Activity Detection (VAD).
@@ -54,7 +65,7 @@ class STTService:
         # Log to debug panel if available
         if self._debug_logger:
             self._debug_logger(message, level)
-        print(f"[STT {level.upper()}] {message}")
+        print(_safe_console_text(f"[STT {level.upper()}] {message}"))
 
     def _init_recognizer(self):
         """Initialize the speech recognizer."""
@@ -247,7 +258,7 @@ class STTService:
         lang = self._map_language_code(self.config.language)
 
         chain = self._build_provider_chain()
-        self._log(f"Provider chain: {chain}")
+        self._log(f"Provider chain: {chain} | language: {lang}")
 
         for provider in chain:
             if provider == "elevenlabs":
@@ -332,6 +343,8 @@ class STTService:
             "en": "en-US",
             "de-DE": "de-DE",
             "de": "de-DE",
+            "zh-CN": "zh-CN",
+            "zh": "zh-CN",
         }
         return lang_map.get(configured, "en-US")
 
